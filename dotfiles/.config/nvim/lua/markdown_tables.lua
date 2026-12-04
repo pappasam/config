@@ -19,7 +19,8 @@ end
 
 -- Reuse the installed inline queries, including conceal metadata, so cell
 -- markup follows the same rules as the surrounding Markdown at level 3.
-local function cell_units(text)
+local function cell_units(text, column)
+  column = column + #(text:match("^%s*") or "")
   text = vim.trim(text):gsub("\t", " ")
   local spans = {}
   local query = vim.treesitter.query.get("markdown_inline", "highlights")
@@ -58,7 +59,13 @@ local function cell_units(text)
       end
     end
     if not hidden then
-      units[#units + 1] = { char, hl, vim.fn.strdisplaywidth(char) }
+      units[#units + 1] = {
+        char,
+        hl,
+        vim.fn.strdisplaywidth(char),
+        column + byte,
+        column + byte + #char,
+      }
     end
     byte = byte + #char
   end
@@ -96,16 +103,7 @@ local function wrap(units, width)
   return #lines > 0 and lines or { {} }
 end
 
-local function add(chunks, text, hl)
-  local last = chunks[#chunks]
-  if last and last[2] == hl then
-    last[1] = last[1] .. text
-  elseif text ~= "" then
-    chunks[#chunks + 1] = { text, hl }
-  end
-end
-
-local function render_table(buf, ns, node, available)
+local function render_table(buf, ns, node, available, state)
   local rows, widths, minimum, align = {}, {}, {}, {}
   local delimiter
   local first_row, first_col = node:range()
@@ -130,7 +128,7 @@ local function render_table(buf, ns, node, available)
     elseif
       child:type() == "pipe_table_header" or child:type() == "pipe_table_row"
     then
-      local row = { line = child:start(), cells = {} }
+      local row = { line = child:start(), cells = {}, ranges = {} }
       local source =
         vim.api.nvim_buf_get_lines(buf, row.line, row.line + 1, false)[1]
       if source:sub(1, #prefix) ~= prefix then
@@ -138,7 +136,10 @@ local function render_table(buf, ns, node, available)
       end
       for cell in child:iter_children() do
         if cell:type() == "pipe_table_cell" then
-          local units = cell_units(vim.treesitter.get_node_text(cell, buf))
+          local _, column, _, finish = cell:range()
+          local units =
+            cell_units(vim.treesitter.get_node_text(cell, buf), column)
+          row.ranges[#row.ranges + 1] = { column, finish }
           local index, width = #row.cells + 1, 0
           for _, unit in ipairs(units) do
             width = width + unit[3]
@@ -202,15 +203,41 @@ local function render_table(buf, ns, node, available)
     border("├", "┼", "┤"),
     #rows == 1 and { border("╰", "┴", "╯") } or nil
   )
+  local navigation = require("markdown_table_navigation")
+  state.delimiters[delimiter] = {
+    before = rows[1].line,
+    after = rows[2] and rows[2].line or delimiter + 1,
+  }
   for index, row in ipairs(rows) do
+    row.table_start = first_row
     local cells, height = {}, 1
     for i, width in ipairs(widths) do
       cells[i] = wrap(row.cells[i] or {}, width)
       height = math.max(height, #cells[i])
     end
-    local lines = {}
+    row.lines, row.marks = {}, {}
+    row.source =
+      vim.api.nvim_buf_get_lines(buf, row.line, row.line + 1, false)[1]
     for line = 1, height do
-      local chunks = { { prefix .. "│", border_hl } }
+      local tokens, x = {}, 0
+      local function token(text, hl, column, finish, cell)
+        local width = vim.fn.strdisplaywidth(text)
+        tokens[#tokens + 1] = {
+          text = text,
+          hl = hl,
+          col = column,
+          finish = finish,
+          cell = cell,
+          x = x,
+        }
+        x = x + width
+      end
+      token(
+        prefix .. "│",
+        border_hl,
+        row.source:sub(#prefix + 1, #prefix + 1) == "|" and #prefix or nil,
+        #prefix + 1
+      )
       for i, width in ipairs(widths) do
         local units, used = cells[i][line] or {}, 0
         for _, unit in ipairs(units) do
@@ -219,39 +246,50 @@ local function render_table(buf, ns, node, available)
         local padding = width - used
         local left = align[i] == "right" and padding
           or (align[i] == "center" and math.floor(padding / 2) or 0)
-        add(chunks, (" "):rep(left + 1), "Normal")
+        token((" "):rep(left + 1), "Normal")
         for _, unit in ipairs(units) do
-          add(chunks, unit[1], unit[2])
+          token(unit[1], unit[2], unit[4], unit[5], i)
         end
-        add(chunks, (" "):rep(padding - left + 1), "Normal")
-        add(chunks, "│", border_hl)
+        local range = row.ranges[i]
+        local column = #units > 0 and units[#units][5]
+          or (line == 1 and range and range[1] or nil)
+        token((" "):rep(padding - left + 1), "Normal", column, column, i)
+        token(
+          "│",
+          border_hl,
+          i == #widths and (row.source:find("|%s*$") or #row.source + 1) - 1
+            or (range and range[2]),
+          nil
+        )
       end
-      -- Stripe wrapped body rows, keeping the outer borders on the normal background.
       if index % 2 == 0 then
-        for i = 2, #chunks - 1 do
-          local chunk = chunks[i]
-          chunk[2] = { chunk[2], "CursorLine" }
+        for i = 2, #tokens - 1 do
+          tokens[i].hl = { tokens[i].hl, "CursorLine" }
         end
       end
-      lines[#lines + 1] = chunks
+      row.lines[#row.lines + 1] = tokens
     end
     if index == #rows and #rows > 1 then
-      lines[#lines + 1] = border("╰", "┴", "╯")
+      row.bottom = border("╰", "┴", "╯")
     end
-    local first = table.remove(lines, 1)
-    mark(row.line, first, lines)
+    if index == 1 then
+      row.top = border("╭", "┬", "╮")
+    end
+    row.previous = index > 1 and rows[index - 1].line or row.line - 1
+    row.following = index < #rows and rows[index + 1].line
+      or math.max(row.line, delimiter) + 1
+    state.rows[row.line] = row
+    navigation.draw(state, row)
   end
-  vim.api.nvim_buf_set_extmark(buf, ns, first_row, 0, {
-    virt_lines = { border("╭", "┬", "╮") },
-    virt_lines_above = true,
-  })
 end
 
 local function clear(state)
   if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
     vim.api.nvim_buf_clear_namespace(state.buf, state.ns, 0, -1)
   end
-  state.buf, state.tick = nil, nil
+  state.buf, state.tick, state.rows, state.goal = nil, nil, {}, nil
+  state.delimiters = {}
+  state.navigation_signature = nil
 end
 
 function M.refresh()
@@ -280,16 +318,21 @@ function M.refresh()
       end
       if state.buf ~= buf or state.tick ~= tick or state.width ~= width then
         clear(state)
-        state.buf, state.tick, state.width = buf, tick, width
+        state.buf, state.tick, state.width, state.win = buf, tick, width, win
         local parser = vim.treesitter.get_parser(buf, "markdown")
         local query =
           vim.treesitter.query.parse("markdown", "(pipe_table) @table")
         for _, node in query:iter_captures(parser:parse()[1]:root(), buf) do
-          render_table(buf, state.ns, node, width)
+          render_table(buf, state.ns, node, width, state)
         end
       end
+      require("markdown_table_navigation").refresh(state)
     end
   end
+end
+
+function M.state(win)
+  return windows[win or vim.api.nvim_get_current_win()]
 end
 
 local function schedule()
@@ -304,6 +347,7 @@ local function schedule()
 end
 
 function M.setup()
+  require("markdown_table_navigation").setup()
   if not group then
     group = vim.api.nvim_create_augroup("MarkdownTables", { clear = true })
     vim.api.nvim_create_autocmd({
@@ -316,7 +360,15 @@ function M.setup()
       "TextChangedI",
       "TextChangedP",
       "InsertLeave",
+      "ModeChanged",
+      "WinLeave",
     }, { group = group, callback = schedule })
+    -- Reposition inline decorations before Neovim flushes the moved cursor.
+    -- Deferring this lets one frame place it at the concealed row's edge.
+    vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+      group = group,
+      callback = M.refresh,
+    })
     vim.api.nvim_create_autocmd("OptionSet", {
       group = group,
       pattern = {
