@@ -226,9 +226,10 @@ local function render_table(buf, ns, node, available)
         add(chunks, (" "):rep(padding - left + 1), "Normal")
         add(chunks, "│", border_hl)
       end
-      -- Stripe logical body rows, including all their wrapped lines.
+      -- Stripe wrapped body rows, keeping the outer borders on the normal background.
       if index % 2 == 0 then
-        for _, chunk in ipairs(chunks) do
+        for i = 2, #chunks - 1 do
+          local chunk = chunks[i]
           chunk[2] = { chunk[2], "CursorLine" }
         end
       end
