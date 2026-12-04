@@ -19,9 +19,15 @@ end
 
 -- Reuse the installed inline queries, including conceal metadata, so cell
 -- markup follows the same rules as the surrounding Markdown at level 3.
-local function cell_units(text, column)
-  column = column + #(text:match("^%s*") or "")
-  text = vim.trim(text):gsub("\t", " ")
+local function cell_units(text, column, padding)
+  local leading = #(text:match("^%s*") or "")
+  local finish = padding and padding.last - column
+    or #text - #(text:match("%s*$") or "")
+  if padding then
+    leading = math.min(leading, padding.first - column)
+  end
+  text = text:sub(leading + 1, finish):gsub("\t", " ")
+  column = column + leading
   local spans = {}
   local query = vim.treesitter.query.get("markdown_inline", "highlights")
   if query then
@@ -65,6 +71,7 @@ local function cell_units(text, column)
         vim.fn.strdisplaywidth(char),
         column + byte,
         column + byte + #char,
+        padding and column + byte >= padding.first,
       }
     end
     byte = byte + #char
@@ -85,18 +92,18 @@ local function wrap(units, width)
     end
     local next_start = finish
     if finish <= #units and space and space > start then
-      finish, next_start = space, space + 1
+      finish, next_start = units[space][6] and space + 1 or space, space + 1
     end
     local line = {}
     for i = start, finish - 1 do
       line[#line + 1] = units[i]
     end
-    while #line > 0 and line[#line][1] == " " do
+    while #line > 0 and line[#line][1] == " " and not line[#line][6] do
       table.remove(line)
     end
     lines[#lines + 1] = line
     start = next_start
-    while units[start] and units[start][1] == " " do
+    while units[start] and units[start][1] == " " and not units[start][6] do
       start = start + 1
     end
   end
@@ -104,6 +111,7 @@ local function wrap(units, width)
 end
 
 local function render_table(buf, ns, node, available, state)
+  local navigation = require("markdown_table_navigation")
   local rows, widths, minimum, align = {}, {}, {}, {}
   local delimiter
   local first_row, first_col = node:range()
@@ -137,8 +145,13 @@ local function render_table(buf, ns, node, available, state)
       for cell in child:iter_children() do
         if cell:type() == "pipe_table_cell" then
           local _, column, _, finish = cell:range()
-          local units =
-            cell_units(vim.treesitter.get_node_text(cell, buf), column)
+          local padding =
+            navigation.padding(state.win, row.line, { column, finish }, source)
+          local units = cell_units(
+            vim.treesitter.get_node_text(cell, buf),
+            column,
+            padding
+          )
           row.ranges[#row.ranges + 1] = { column, finish }
           local index, width = #row.cells + 1, 0
           for _, unit in ipairs(units) do
@@ -203,7 +216,6 @@ local function render_table(buf, ns, node, available, state)
     border("├", "┼", "┤"),
     #rows == 1 and { border("╰", "┴", "╯") } or nil
   )
-  local navigation = require("markdown_table_navigation")
   state.delimiters[delimiter] = {
     before = rows[1].line,
     after = rows[2] and rows[2].line or delimiter + 1,
@@ -316,7 +328,14 @@ function M.refresh()
         vim.api.nvim__ns_set(state.ns, { wins = { win } })
         windows[win] = state
       end
-      if state.buf ~= buf or state.tick ~= tick or state.width ~= width then
+      local navigation = require("markdown_table_navigation")
+      local padding = state.win and navigation.padding_signature(state)
+      if
+        state.buf ~= buf
+        or state.tick ~= tick
+        or state.width ~= width
+        or state.padding ~= padding
+      then
         clear(state)
         state.buf, state.tick, state.width, state.win = buf, tick, width, win
         local parser = vim.treesitter.get_parser(buf, "markdown")
@@ -325,8 +344,9 @@ function M.refresh()
         for _, node in query:iter_captures(parser:parse()[1]:root(), buf) do
           render_table(buf, state.ns, node, width, state)
         end
+        state.padding = navigation.padding_signature(state)
       end
-      require("markdown_table_navigation").refresh(state)
+      navigation.refresh(state)
     end
   end
 end

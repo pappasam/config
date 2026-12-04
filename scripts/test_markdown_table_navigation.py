@@ -424,12 +424,249 @@ def check(nvim, plain):
     assert "Error" not in errors and "stack traceback" not in errors, errors
 
 
+def check_append(nvim):
+    nvim.command("setlocal conceallevel=3 concealcursor=nvic")
+
+    def position(column):
+        # Enter the table, then the cell, then position within that cell.
+        for _ in range(3):
+            nvim.current.window.cursor = (5, column)
+            settle(nvim)
+            if nvim.current.window.cursor == (5, column):
+                return
+        raise AssertionError((column, nvim.current.window.cursor))
+
+    def fixture(source, column):
+        nvim.current.buffer[:] = [
+            "Before",
+            "",
+            "| A | B |",
+            "| - | - |",
+            source,
+            "",
+            "After",
+        ]
+        settle(nvim)
+        position(column)
+
+    for source, column, end in [
+        ("| first | second |", 2, 7),
+        (SOURCE[4], 10, SOURCE[4].rindex(" |")),
+        ("|first|second|", 1, 6),
+        ("| | second |", 1, 1),
+        ("| 世界 | second |", 2, 8),
+        ("| **bold** | second |", 4, 10),
+        ("first | second", 8, 14),
+        ("first | " + "long text " * 80 + "end", 8, 811),
+    ]:
+        fixture(source, column)
+        cursor_frames(nvim)
+        keys(nvim, "A")
+        assert nvim.funcs.mode() == "i"
+        assert nvim.current.window.cursor == (5, end), (
+            source,
+            nvim.current.window.cursor,
+            end,
+        )
+        assert nvim.current.buffer[4] == source
+        row, col, char = cursor_screen(nvim)
+        assert char == " ", (source, row, col, char)
+        frames = cursor_frames(nvim)
+        assert all(frame == [1, row - 1, col - 1] for frame in frames), frames
+        keys(nvim, "X\x1b")
+        raw = source.encode()
+        once = (raw[:end] + b"X" + raw[end:]).decode()
+        twice = (raw[:end] + b"XX" + raw[end:]).decode()
+        assert nvim.current.buffer[4] == once
+        position(column)
+        keys(nvim, ".")
+        assert nvim.current.buffer[4] == twice
+        keys(nvim, "u")
+        assert nvim.current.buffer[4] == once
+        keys(nvim, "u")
+        assert nvim.current.buffer[4] == source
+        keys(nvim, "\x12")
+        assert nvim.current.buffer[4] == once
+
+    fixture("| first | second |", 2)
+    keys(nvim, "3AX\x1b")
+    assert nvim.current.buffer[4] == "| firstXXX | second |"
+    fixture("| first | second |", 2)
+    keys(nvim, "qaAX\x1bq")
+    keys(nvim, "@a")
+    assert nvim.current.buffer[4] == "| firstXX | second |"
+
+    # An A used as a find target is not an append command.
+    fixture("| has A letter | second |", 2)
+    keys(nvim, "fAiX\x1b")
+    assert nvim.current.buffer[4] == "| has XA letter | second |"
+
+    # Outside rendered cells, A keeps its native line-end behavior.
+    nvim.current.window.cursor = (1, 0)
+    settle(nvim)
+    keys(nvim, "AX\x1b")
+    assert nvim.current.buffer[0] == "BeforeX"
+    nvim.command("setlocal conceallevel=0")
+    settle(nvim)
+    nvim.current.window.cursor = (5, 2)
+    keys(nvim, "AX\x1b")
+    assert nvim.current.buffer[4] == "| has XA letter | second |X"
+
+
+def check_trailing_spaces(nvim):
+    nvim.command("setlocal conceallevel=3 concealcursor=nvic")
+    source = (
+        "| TDS eNPS went from -14 to +19 (27 people). | "
+        "Slide 9 (eNPS by Department), slide 17 (Bright spots), slide 37 "
+        "(TDS deep dive). 2025 TDS = DevOps and Engineering + Data Science "
+        "and Product. |"
+    )
+    nvim.current.buffer[:] = [
+        "Before",
+        "",
+        "| Claim | Reasoning |",
+        "| --- | --- |",
+        source,
+        "",
+        "After",
+    ]
+    settle(nvim)
+    for _ in range(3):
+        nvim.current.window.cursor = (5, 2)
+        settle(nvim)
+    keys(nvim, "A")
+    start = cursor_screen(nvim)
+    end = source.index(" |")
+    for action, inserted in [
+        (" ", " "),
+        (" ", "  "),
+        ("<BS>", " "),
+        (" ", "  "),
+        ("tail", "  tail"),
+    ]:
+        cursor_frames(nvim)
+        keys(nvim, action)
+        assert nvim.current.buffer[4] == source[:end] + inserted + source[end:]
+        assert nvim.current.window.cursor == (5, end + len(inserted))
+        row, col, char = cursor_screen(nvim)
+        assert [row, col, char] == [start[0], start[1] + len(inserted), " "]
+        assert all(frame == [1, row - 1, col - 1] for frame in cursor_frames(nvim))
+    keys(nvim, "\x1b")
+    keys(nvim, "u")
+    assert nvim.current.buffer[4] == source
+
+    # Spaces themselves may wrap. They must remain inside this cell, rather
+    # than being dropped by the word-wrap algorithm or mapped to its border.
+    keys(nvim, "A")
+    start = cursor_screen(nvim)
+    border = start[1]
+    while nvim.funcs.screenstring(start[0], border) != "│":
+        border += 1
+        assert border <= 70
+    spaces = " " * (border - start[1])
+    keys(nvim, spaces)
+    assert nvim.current.buffer[4] == source[:end] + spaces + source[end:]
+    assert nvim.current.window.cursor == (5, end + len(spaces))
+    assert cursor_screen(nvim) == [start[0] + 1, 4, " "]
+    keys(nvim, "<BS>")
+    assert cursor_screen(nvim) == [start[0], border - 1, " "]
+    keys(nvim, "\x1b")
+    # Leaving Insert mode still shows the actual trailing-space cursor.
+    assert cursor_screen(nvim) == [start[0], border - 2, " "]
+
+    # Ordinary a must work too, including insertion immediately before a pipe.
+    unpadded = source[:end] + source[end + 1 :]
+    nvim.current.buffer[4] = unpadded
+    settle(nvim)
+    for _ in range(3):
+        nvim.current.window.cursor = (5, end - 1)
+        settle(nvim)
+    keys(nvim, "a")
+    start = cursor_screen(nvim)
+    keys(nvim, " ")
+    assert nvim.current.buffer[4] == source
+    assert nvim.current.window.cursor == (5, end + 1)
+    assert cursor_screen(nvim) == [start[0], start[1] + 1, " "]
+    keys(nvim, "<BS>")
+    assert nvim.current.buffer[4] == unpadded
+    assert cursor_screen(nvim) == start
+    keys(nvim, "\x1b")
+
+
+def check_counted_rows(nvim):
+    nvim.command("setlocal conceallevel=3 concealcursor=nvic")
+    source = [
+        "Before",
+        "",
+        "| Claim | Reasoning |",
+        "| --- | --- |",
+        "| "
+        + "Long claim with wrapped text. " * 4
+        + "End??? | Right first "
+        + "reasoning " * 15
+        + "|",
+        "| The next claim is shorter. | Right second explanation. |",
+        "| Third claim. | Right third explanation. |",
+        "",
+        "After prose",
+        "Another ordinary line",
+        "Last ordinary line",
+    ]
+    nvim.current.buffer[:] = source
+    settle(nvim)
+
+    def position(row, column):
+        for _ in range(3):
+            nvim.current.window.cursor = (row, column)
+            settle(nvim)
+            if nvim.current.window.cursor == (row, column):
+                return
+        raise AssertionError(nvim.current.window.cursor)
+
+    position(5, source[4].index("End???") + 5)
+    keys(nvim, "1j")
+    assert nvim.current.window.cursor == (6, source[5].index("The next"))
+    assert cursor_screen(nvim)[2] == "T"
+    keys(nvim, "1k")
+    assert nvim.current.window.cursor == (5, source[4].index("Long claim"))
+    keys(nvim, "2j")
+    assert nvim.current.window.cursor == (7, source[6].index("Third claim"))
+    keys(nvim, "2k")
+    assert nvim.current.window.cursor == (5, source[4].index("Long claim"))
+
+    position(5, source[4].index("Right first") + 8)
+    keys(nvim, "1j")
+    assert nvim.current.window.cursor == (6, source[5].index("Right second"))
+    keys(nvim, "1k")
+    assert nvim.current.window.cursor == (5, source[4].index("Right first"))
+    keys(nvim, "2j")
+    assert nvim.current.window.cursor == (7, source[6].index("Right third"))
+    keys(nvim, "2k")
+    assert nvim.current.window.cursor == (5, source[4].index("Right first"))
+    keys(nvim, "v1j")
+    assert nvim.funcs.mode() == "v"
+    assert nvim.current.window.cursor == (6, source[5].index("Right second"))
+    keys(nvim, "\x1b")
+
+    position(5, source[4].index("Long claim"))
+    keys(nvim, "j")
+    assert nvim.current.window.cursor[0] == 5, "uncounted j still follows wrapped lines"
+    assert nvim.current.window.cursor[1] > source[4].index("Long claim")
+    position(9, 2)
+    keys(nvim, "2j")
+    assert nvim.current.window.cursor == (11, 2), "prose keeps native counted motion"
+    assert nvim.current.buffer[:] == source
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="markdown-table-navigation-") as temp:
         os.environ["NVIM_LOG_FILE"] = str(Path(temp) / "nvim.log")
         instances = [editor(), editor()]
         try:
             check(*instances)
+            check_append(instances[0])
+            check_trailing_spaces(instances[0])
+            check_counted_rows(instances[0])
             print("Markdown table navigation checks passed.")
         finally:
             for instance in instances:

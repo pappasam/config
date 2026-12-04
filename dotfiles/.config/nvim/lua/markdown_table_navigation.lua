@@ -1,5 +1,7 @@
 local M = {}
 local api = vim.api
+local append_namespace
+local append_request
 
 local function state(win)
   return require("markdown_tables").state(win)
@@ -56,6 +58,9 @@ local function cell_at(row, column, previous)
   -- A source pipe is the boundary between cells. Crossing it counts as
   -- entering the neighboring cell, rather than stopping on decoration.
   if previous and previous.line == row.line and previous.cell then
+    if column == previous.col then
+      return previous.cell
+    end
     local direction = column < previous.col and -1 or 1
     return math.max(1, math.min(#row.cells, previous.cell + direction))
   end
@@ -67,13 +72,85 @@ local function cell_at(row, column, previous)
   return #row.cells
 end
 
+local function cell_end(row, cell)
+  local range = row.ranges[cell]
+  if range then
+    local text = row.source:sub(range[1] + 1, range[2])
+    return range[2] - #(text:match("%s*$") or "")
+  end
+end
+
+function M.padding(win, line, range, source)
+  if win ~= api.nvim_get_current_win() then
+    return
+  end
+  local cursor = api.nvim_win_get_cursor(win)
+  if cursor[1] - 1 ~= line then
+    return
+  end
+  local text = source:sub(range[1] + 1, range[2])
+  local first = range[2] - #(text:match("%s*$") or "")
+  local last = cursor[2]
+  if vim.fn.mode():sub(1, 1) ~= "i" then
+    last = last + 1
+  end
+  if cursor[2] >= first and last > first and last <= range[2] then
+    return { first = first, last = last }
+  end
+end
+
+function M.padding_signature(s)
+  local cursor = api.nvim_win_get_cursor(s.win)
+  local row = s.rows and s.rows[cursor[1] - 1]
+  if row then
+    for cell, range in ipairs(row.ranges) do
+      local padding = M.padding(s.win, row.line, range, row.source)
+      if padding then
+        return ("%d:%d:%d:%d"):format(
+          row.line,
+          cell,
+          padding.first,
+          padding.last
+        )
+      end
+    end
+  end
+end
+
+local function insertion_point(s, row, column)
+  if not s.starting_append and vim.fn.mode():sub(1, 1) ~= "i" then
+    return
+  end
+  local cell
+  for index, range in ipairs(row.ranges) do
+    if column >= cell_end(row, index) and column <= range[2] then
+      cell = index
+      break
+    end
+  end
+  if not cell then
+    return
+  end
+  for line = #row.lines, 1, -1 do
+    local tokens = row.lines[line]
+    for index = #tokens, 1, -1 do
+      local token = tokens[index]
+      if token.col and token.cell == cell then
+        return { line = line, index = index, token = token }
+      end
+    end
+  end
+end
+
 local function enter_cell(s, cursor)
   if s.win ~= api.nvim_get_current_win() or vim.fn.mode():sub(1, 1) == "c" then
     return cursor
   end
   local previous = s.location
   local row = s.rows[cursor[1] - 1]
-  local cell = row and cell_at(row, cursor[2], previous)
+  local insertion = row and insertion_point(s, row, cursor[2])
+  local cell = insertion and insertion.token.cell
+    or (row and cell_at(row, cursor[2], previous))
   -- Edits retain Vim's resulting cursor position. Only navigation changes
   -- cell entry, including native word motions, searches, marks and clicks.
   if
@@ -223,7 +300,9 @@ function M.draw(s, row)
   local cursor = api.nvim_win_get_cursor(s.win)
   local active = s.win == api.nvim_get_current_win()
     and cursor[1] - 1 == row.line
-  local point = active and locate(row, cursor[2]) or nil
+  local point = active
+      and (insertion_point(s, row, cursor[2]) or locate(row, cursor[2]))
+    or nil
   row.active_line = point and point.line or 1
   local visual = selection(s.win)
   local above, below = {}, {}
@@ -339,17 +418,18 @@ local function nearest(tokens, x, cell)
   return best
 end
 
-function M.move(direction, count)
+function M.move(direction, count, logical)
   -- A macro can edit and move before TextChanged/CursorMoved have fired.
   require("markdown_tables").refresh()
   local s = state()
   local cursor = api.nvim_win_get_cursor(0)
   local row = s and s.rows[cursor[1] - 1]
+  local key = (logical and "" or "g") .. (direction < 0 and "k" or "j")
   if not row then
     -- Native screen motions see the concealed source row as having no text
     -- and land at its end. Resolve table entry explicitly instead.
     for step = 1, count do
-      vim.cmd.normal({ direction < 0 and "gk" or "gj", bang = true })
+      vim.cmd.normal({ key, bang = true })
       local destination = api.nvim_win_get_cursor(0)
       local entry = s and s.rows[destination[1] - 1]
       local first = entry and first_text(entry)
@@ -358,7 +438,7 @@ function M.move(direction, count)
         s.goal = nil
         M.refresh(s)
         if step < count then
-          M.move(direction, count - step)
+          M.move(direction, count - step, logical)
         end
         return
       end
@@ -373,8 +453,16 @@ function M.move(direction, count)
   if not goal or goal.row ~= cursor[1] or goal.col ~= cursor[2] then
     goal = { x = point.token.x, cell = point.token.cell }
   end
+  if logical then
+    goal.cell = cell_at(row, cursor[2], s.location)
+  end
   local line, target = point.line, point.token
   for step = 1, count do
+    -- Counted j/k traverse table rows, preserving the cell's column rather
+    -- than the source byte offset (which can land in a different cell).
+    if logical then
+      line = direction < 0 and 1 or #row.lines
+    end
     repeat
       line = line + direction
       if line < 1 or line > #row.lines then
@@ -391,7 +479,7 @@ function M.move(direction, count)
           s.goal = nil
           if step < count then
             vim.cmd.normal({
-              (count - step) .. (direction < 0 and "gk" or "gj"),
+              (count - step) .. key,
               bang = true,
             })
           end
@@ -497,10 +585,13 @@ end
 local function motion(key, direction, screen)
   return function()
     local s = state()
-    if s and s.rows and next(s.rows) and (screen or vim.v.count == 0) then
-      return ("<Cmd>lua require('markdown_table_navigation').move(%d,%d)<CR>"):format(
+    local logical = not screen and vim.v.count > 0
+    local row = api.nvim_win_get_cursor(0)[1] - 1
+    if s and s.rows and next(s.rows) and (not logical or s.rows[row]) then
+      return ("<Cmd>lua require('markdown_table_navigation').move(%d,%d,%s)<CR>"):format(
         direction,
-        vim.v.count1
+        vim.v.count1,
+        tostring(logical)
       )
     end
     return not screen and vim.v.count == 0 and "g" .. key or key
@@ -508,6 +599,57 @@ local function motion(key, direction, screen)
 end
 
 function M.setup()
+  if not append_namespace then
+    append_namespace = api.nvim_create_namespace("markdown_table_append")
+    -- Observe the native command, including its replay by '.' and macros.
+    -- Replacing A with cursor movement + i would lose native append repeat.
+    vim.on_key(function(key)
+      append_request = nil
+      if key == "A" and vim.fn.mode(1) == "n" then
+        require("markdown_tables").refresh()
+        local s = state()
+        local cursor = api.nvim_win_get_cursor(0)
+        if s and s.buf and s.rows[cursor[1] - 1] then
+          local row = s.rows[cursor[1] - 1]
+          local cell = cell_at(row, cursor[2], s.location)
+          append_request = {
+            win = s.win,
+            buf = s.buf,
+            line = row.line,
+            column = cell_end(row, cell),
+          }
+        end
+      end
+    end, append_namespace)
+    local group =
+      api.nvim_create_augroup("MarkdownTableAppend", { clear = true })
+    api.nvim_create_autocmd("InsertEnter", {
+      group = group,
+      callback = function()
+        local request = append_request
+        append_request = nil
+        if
+          not request
+          or not request.column
+          or request.win ~= api.nvim_get_current_win()
+          or request.buf ~= api.nvim_get_current_buf()
+        then
+          return
+        end
+        local s = state()
+        -- Native A already allows a cursor past the last byte. Avoid resetting
+        -- that position while InsertEnter still reports Normal mode.
+        if api.nvim_win_get_cursor(0)[2] ~= request.column then
+          api.nvim_win_set_cursor(0, { request.line + 1, request.column })
+        end
+        -- InsertEnter restores the cursor unless v:char is nonempty.
+        vim.v.char = "A"
+        s.starting_append = true
+        M.refresh(s)
+        s.starting_append = nil
+      end,
+    })
+  end
   if vim.b.markdown_table_navigation then
     return
   end
