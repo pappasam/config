@@ -142,7 +142,7 @@ local function insertion_point(s, row, column)
   end
 end
 
-local function enter_cell(s, cursor)
+local function enter_cell(s, cursor, entry_row)
   if s.win ~= api.nvim_get_current_win() or vim.fn.mode():sub(1, 1) == "c" then
     return cursor
   end
@@ -168,7 +168,9 @@ local function enter_cell(s, cursor)
     end
     if row then
       if previous.table_start ~= row.table_start then
-        row, cell = s.rows[row.table_start], 1
+        -- Vertical movement chooses the row at the table edge it enters.
+        -- Other navigation retains the default of starting at the header.
+        row, cell = entry_row or s.rows[row.table_start], 1
       end
       if previous.line ~= row.line or previous.cell ~= cell then
         local first = first_text(row, cell)
@@ -363,8 +365,8 @@ function M.draw(s, row)
   end
 end
 
-function M.refresh(s)
-  local cursor = enter_cell(s, api.nvim_win_get_cursor(s.win))
+function M.refresh(s, entry_row)
+  local cursor = enter_cell(s, api.nvim_win_get_cursor(s.win), entry_row)
   local visual = selection(s.win)
   local search = search_pattern()
   local signature = vim.inspect({
@@ -436,7 +438,7 @@ function M.move(direction, count, logical)
       if first then
         api.nvim_win_set_cursor(0, { entry.line + 1, first.token.col })
         s.goal = nil
-        M.refresh(s)
+        M.refresh(s, entry)
         if step < count then
           M.move(direction, count - step, logical)
         end
@@ -587,7 +589,12 @@ local function motion(key, direction, screen)
     local s = state()
     local logical = not screen and vim.v.count > 0
     local row = api.nvim_win_get_cursor(0)[1] - 1
-    if s and s.rows and next(s.rows) and (not logical or s.rows[row]) then
+    if
+      s
+      and s.rows
+      and next(s.rows)
+      and (not logical or s.rows[row] or s.rows[row + direction])
+    then
       return ("<Cmd>lua require('markdown_table_navigation').move(%d,%d,%s)<CR>"):format(
         direction,
         vim.v.count1,

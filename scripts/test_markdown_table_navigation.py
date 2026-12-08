@@ -658,6 +658,49 @@ def check_counted_rows(nvim):
     assert nvim.current.buffer[:] == source
 
 
+def check_entry_from_below(nvim):
+    nvim.command("setlocal conceallevel=3 concealcursor=nvic")
+    bottom = "| **Bottom cell** " + "wrapped words " * 12 + "| Right bottom cell |"
+    source = [
+        "Before",
+        "",
+        "| Left heading | Right heading |",
+        "| --- | --- |",
+        "| First body cell | Right first cell |",
+        bottom,
+        "",
+        "After",
+    ]
+    nvim.current.buffer[:] = source
+    settle(nvim)
+    for below, column in [("", 0), ("Prose immediately below the table", 12)]:
+        nvim.current.buffer[6] = below
+        settle(nvim)
+        for action in ["gk", "k", "1k", "<Up>"]:
+            nvim.current.window.cursor = (7, column)
+            settle(nvim)
+            cursor_frames(nvim)
+            keys(nvim, action)
+            assert nvim.current.window.cursor == (6, bottom.index("Bottom")), action
+            row, col, char = cursor_screen(nvim)
+            assert char == "B", action
+            assert all(
+                frame == [1, row - 1, col - 1] for frame in cursor_frames(nvim)
+            ), action
+        for action in ["2gk", "2k"]:
+            nvim.current.window.cursor = (7, column)
+            settle(nvim)
+            keys(nvim, action)
+            assert nvim.current.window.cursor == (5, source[4].index("First"))
+
+    # Entry from above still starts at the first header cell.
+    for action in ["gj", "j"]:
+        nvim.current.window.cursor = (2, 0)
+        settle(nvim)
+        keys(nvim, action)
+        assert nvim.current.window.cursor == (3, source[2].index("Left heading"))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="markdown-table-navigation-") as temp:
         os.environ["NVIM_LOG_FILE"] = str(Path(temp) / "nvim.log")
@@ -667,6 +710,7 @@ if __name__ == "__main__":
             check_append(instances[0])
             check_trailing_spaces(instances[0])
             check_counted_rows(instances[0])
+            check_entry_from_below(instances[0])
             print("Markdown table navigation checks passed.")
         finally:
             for instance in instances:
