@@ -204,18 +204,18 @@ command! Focus call s:focuswriting()
 function! s:focuswriting()
   set lazyredraw
   try
-    normal! ma
+    let original_cursor = getcurpos()
     let current_buffer = bufnr('%')
     let original_window = win_getid()
     let focus_origin = get(w:, 'focuswriting_origin', original_window)
     tabe
     " Left Window
-    let w:focuswriting = 1
-    setlocal nomodifiable readonly nobuflisted nonumber norelativenumber fillchars=eob:\  colorcolumn=0 winhighlight=Normal:NormalFloat
+    let w:focuswriting_padding = bufnr('%')
+    setlocal buftype=nofile bufhidden=wipe noswapfile nomodifiable readonly nobuflisted nonumber norelativenumber fillchars=eob:\  colorcolumn=0 winhighlight=Normal:NormalFloat
     vsplit
     vsplit
     " Right Window
-    let w:focuswriting = 1
+    let w:focuswriting_padding = bufnr('%')
     setlocal nomodifiable readonly nobuflisted nonumber norelativenumber fillchars=eob:\  colorcolumn=0 winhighlight=Normal:NormalFloat
     wincmd h
     " Middle Window
@@ -224,7 +224,8 @@ function! s:focuswriting()
     execute 'buffer ' .. current_buffer
     setlocal number norelativenumber wrap winfixwidth colorcolumn=0 nofoldenable conceallevel=3 concealcursor=nvic
     wincmd =
-    normal! `azz0
+    call setpos('.', original_cursor)
+    normal! zz0
     let w:focuswriting_origin = focus_origin
     call nvim_win_set_var(original_window, 'focuswriting_origin', focus_origin)
   finally
@@ -248,10 +249,15 @@ endfunction
 
 command! CustomQuitPre call s:custom_quit_pre()
 function! s:custom_quit_pre()
-  " Close sidebars before quitting the only file window in this tab.
-  if exists("w:focuswriting")
-    silent only
+  " Close only padding windows before quitting the writing window.
+  if !exists('w:focuswriting')
+    return
   endif
+  for window in gettabinfo(tabpagenr())[0].windows
+    if getwinvar(window, 'focuswriting_padding', -1) == winbufnr(window)
+      call nvim_win_close(window, v:false)
+    endif
+  endfor
 endfunction
 
 command! CopySelection call s:copy_selection()
