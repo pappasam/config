@@ -1,3 +1,11 @@
+-- shims {{{
+
+-- Compatibility for Plenary's deprecated API calls.
+if vim.nonnil then
+  vim.F.if_nil = vim.nonnil
+end
+
+-- }}}
 -- https://neovim.io/doc/user/pack.html#vim.pack {{{
 
 vim.pack.add({
